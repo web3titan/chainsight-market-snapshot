@@ -1,70 +1,130 @@
 #!/usr/bin/env python3
-"""Market snapshot for the X dept morning/evening brief.
-Fetches spot klines from Binance public data mirror, computes EMA/RSI/MACD,
-recent swing high/low and classic pivot levels. Prints JSON.
-Usage: python3 market_snapshot.py [BTCUSDT ETHUSDT BNBUSDT]
+"""chainsight-market-snapshot: technical snapshot CLI for crypto spot pairs.
+
+Prints 24h ticker stats plus EMA / RSI / MACD / Bollinger / ATR, swing
+levels and classic pivot support-resistance for one or more symbols and
+timeframes. Output is JSON by default (pipe-friendly) or a compact table.
+
+Examples:
+    python3 market_snapshot.py
+    python3 market_snapshot.py BTCUSDT SOLUSDT --intervals 1d 4h 1h
+    python3 market_snapshot.py ETHUSDT --format table --sentiment
 """
-import json, math, sys, urllib.request
+import argparse
+import json
+import sys
 
-BASE = "https://data-api.binance.vision"
+import binance_client
+import indicators
+import sentiment
 
-def get(path):
-    req = urllib.request.Request(BASE + path, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=30) as r:
-        return json.load(r)
+DEFAULT_SYMBOLS = ["BTCUSDT", "ETHUSDT", "BNBUSDT"]
+DEFAULT_INTERVALS = ["1d", "4h"]
 
-def ema(vals, n):
-    k = 2 / (n + 1)
-    out = [vals[0]]
-    for v in vals[1:]:
-        out.append(v * k + out[-1] * (1 - k))
-    return out
 
-def rsi(closes, n=14):
-    gains, losses = [], []
-    for i in range(1, len(closes)):
-        d = closes[i] - closes[i - 1]
-        gains.append(max(d, 0)); losses.append(max(-d, 0))
-    ag = sum(gains[:n]) / n; al = sum(losses[:n]) / n
-    for i in range(n, len(gains)):
-        ag = (ag * (n - 1) + gains[i]) / n
-        al = (al * (n - 1) + losses[i]) / n
-    return 100.0 if al == 0 else 100 - 100 / (1 + ag / al)
+def timeframe_snapshot(symbol, interval):
+    candles = binance_client.klines(symbol, interval=interval, limit=160)
+    closes, highs, lows = candles["closes"], candles["highs"], candles["lows"]
+    price = closes[-1]
+    ema20 = indicators.ema(closes, 20)[-1]
+    ema50 = indicators.ema(closes, 50)[-1]
+    macd_line, macd_signal, macd_hist = indicators.macd(closes)
+    bb_upper, bb_mid, bb_lower = indicators.bollinger(closes)
+    swing_high, swing_low = indicators.swing_levels(highs, lows)
+    # Pivot levels come from the last completed candle.
+    pivots = indicators.pivot_levels(highs[-2], lows[-2], closes[-2])
+    return {
+        "interval": interval,
+        "last_close": price,
+        "trend": indicators.trend_label(price, ema20, ema50),
+        "ema20": round(ema20, 4),
+        "ema50": round(ema50, 4),
+        "rsi14": round(indicators.rsi(closes), 2),
+        "macd": {
+            "line": round(macd_line, 4),
+            "signal": round(macd_signal, 4),
+            "histogram": round(macd_hist, 4),
+        },
+        "bollinger": {
+            "upper": round(bb_upper, 4),
+            "middle": round(bb_mid, 4),
+            "lower": round(bb_lower, 4),
+        },
+        "atr14": round(indicators.atr(highs, lows, closes), 4),
+        "swing_high": swing_high,
+        "swing_low": swing_low,
+        "pivots": {k: round(v, 4) for k, v in pivots.items()},
+    }
 
-def macd(closes):
-    e12, e26 = ema(closes, 12), ema(closes, 26)
-    line = [a - b for a, b in zip(e12, e26)]
-    sig = ema(line, 9)
-    return line[-1], sig[-1], line[-1] - sig[-1]
 
-def analyze(symbol):
-    out = {"symbol": symbol}
-    t = get(f"/api/v3/ticker/24hr?symbol={symbol}")
-    out["ticker24h"] = {k: float(t[k]) for k in ("lastPrice", "priceChangePercent", "highPrice", "lowPrice", "quoteVolume")}
-    for interval, key in (("1d", "daily"), ("4h", "h4")):
-        kl = get(f"/api/v3/klines?symbol={symbol}&interval={interval}&limit=120")
-        closes = [float(k[4]) for k in kl]; highs = [float(k[2]) for k in kl]; lows = [float(k[3]) for k in kl]
-        e20, e50 = ema(closes, 20), ema(closes, 50)
-        m, s, h = macd(closes)
-        last = kl[-1]
-        out[key] = {
-            "last_close": closes[-1],
-            "candle_open_time_ms": last[0],
-            "ema20": e20[-1], "ema50": e50[-1],
-            "rsi14": rsi(closes),
-            "macd": m, "macd_signal": s, "macd_hist": h,
-            "high_14": max(highs[-14:]), "low_14": min(lows[-14:]),
-            "high_30": max(highs[-30:]), "low_30": min(lows[-30:]),
-            "vol_last": float(last[7]), "vol_avg20": sum(float(k[7]) for k in kl[-21:-1]) / 20,
-        }
-    # classic daily pivot from last completed daily candle
-    kl = get(f"/api/v3/klines?symbol={symbol}&interval=1d&limit=3")
-    prev = kl[-2]
-    H, L, C = float(prev[2]), float(prev[3]), float(prev[4])
-    P = (H + L + C) / 3
-    out["pivot_prev_day"] = {"P": P, "R1": 2 * P - L, "S1": 2 * P - H, "R2": P + (H - L), "S2": P - (H - L)}
-    return out
+def symbol_snapshot(symbol, intervals, with_funding=False):
+    snap = {"symbol": symbol, "ticker24h": binance_client.ticker_24h(symbol)}
+    snap["timeframes"] = [timeframe_snapshot(symbol, iv) for iv in intervals]
+    if with_funding:
+        snap["funding"] = binance_client.funding_rate(symbol)
+    return snap
+
+
+def print_table(snapshots):
+    for snap in snapshots:
+        t = snap["ticker24h"]
+        print(
+            f"\n{snap['symbol']}  {t['last_price']}  "
+            f"({t['change_pct_24h']:+.2f}% 24h)"
+        )
+        for tf in snap["timeframes"]:
+            p = tf["pivots"]
+            print(
+                f"  [{tf['interval']}] trend={tf['trend']} "
+                f"EMA20={tf['ema20']} EMA50={tf['ema50']} "
+                f"RSI={tf['rsi14']} ATR={tf['atr14']}"
+            )
+            print(
+                f"       resistance {p['r1']} -> {p['r2']} -> {p['r3']}   "
+                f"support {p['s1']} -> {p['s2']} -> {p['s3']}"
+            )
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Technical snapshot for crypto spot pairs (JSON or table)."
+    )
+    parser.add_argument("symbols", nargs="*", default=DEFAULT_SYMBOLS,
+                        help="spot symbols, e.g. BTCUSDT ETHUSDT")
+    parser.add_argument("--intervals", nargs="+", default=DEFAULT_INTERVALS,
+                        help="kline intervals, e.g. 1d 4h 1h")
+    parser.add_argument("--format", choices=["json", "table"], default="json")
+    parser.add_argument("--sentiment", action="store_true",
+                        help="append the Fear & Greed Index")
+    parser.add_argument("--funding", action="store_true",
+                        help="append perpetual funding rate when available")
+    args = parser.parse_args(argv)
+
+    snapshots = []
+    for symbol in args.symbols:
+        try:
+            snapshots.append(
+                symbol_snapshot(symbol.upper(), args.intervals, args.funding)
+            )
+        except binance_client.MarketDataError as err:
+            print(f"warning: {symbol}: {err}", file=sys.stderr)
+
+    output = {"snapshots": snapshots}
+    if args.sentiment:
+        output["fear_greed"] = sentiment.fear_greed(limit=7)
+
+    if args.format == "table":
+        print_table(snapshots)
+        if args.sentiment and output["fear_greed"]:
+            latest = output["fear_greed"][0]
+            print(
+                f"\nFear & Greed: {latest['value']} "
+                f"({latest['classification']})"
+            )
+    else:
+        print(json.dumps(output, indent=2))
+    return 0 if snapshots else 1
+
 
 if __name__ == "__main__":
-    syms = sys.argv[1:] or ["BTCUSDT", "ETHUSDT", "BNBUSDT"]
-    print(json.dumps([analyze(s) for s in syms], indent=1))
+    sys.exit(main())
